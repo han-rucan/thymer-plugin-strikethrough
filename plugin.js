@@ -10,8 +10,8 @@
  * line under the cursor.
  *
  * Drawing uses the CSS Custom Highlight API: it styles ranges of text without
- * touching the editor's DOM. It cannot collapse the tildes, so they are made
- * transparent and keep their width.
+ * touching the editor's text. It cannot collapse the tildes, so struck lines also
+ * get a one-character font in which `~~` has no width (see font/build.py).
  *
  * Version 1 stored struck text as Thymer's hidden `underline` format, which the
  * SDK's setSegments() silently deletes. Such text is read as struck and turned
@@ -33,7 +33,17 @@ const ICON_SVG =
 	"<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='black' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'>" +
 	"<path d='M5 12h14'/><path d='M16 6.5a4 2 0 0 0 -4 -1.5h-1a3.5 3.5 0 0 0 0 7h2a3.5 3.5 0 0 1 0 7h-1.5a4 2 0 0 1 -4 -1.5'/></svg>";
 
+// Only "~": two in a row are empty glyphs of zero width. Built by font/build.py.
+const MARKS_FAMILY = 'Strikethrough Marks';
+const MARKS_FONT =
+	'AAEAAAALAIAAAwAwR1NVQqhOu0kAAALQAAAAhk9TLzJFXkR0AAABOAAAAGBjbWFwAAwA0QAAAaQAAAA0Z2x5Zg1uYYsAAAHgAAAAPGhlYWQwEIOEAAAAvAAAADZoaGVhBXoB2gAAAPQAAAAkaG10eASwAEYAAAGYAAAADGxvY2EAHgAeAAAB2AAAAAhtYXhwAAUAFAAAARgAAAAgbmFtZZhk4BsAAAIcAAAAhHBvc3Rv02J0AAACoAAAAC0AAQAAAAEAAOLJ7chfDzz1AAMD6AAAAADnUR/+AAAAAOdRH/4ARgD6AhIBrgAAAAMAAgAAAAAAAAABAAADIP84AAACWABGAEYCEgABAAAAAAAAAAAAAAAAAAAAAwABAAAAAwASAAEAAAAAAAIAAAAAAAAAAAAAAAAAAAAAAAMCWAGQAAUABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAAAAAAAAAAAAAAAD8/Pz8AAAB+AH4DIP84AAADIADIAAAAAAAAAAAAAAAAAAAAIAACAlgAAAJYAEYAAAAAAAAAAgAAAAMAAAAUAAMAAQAAABQABAAgAAAABAAEAAEAAAB+//8AAAB+////gwABAAAAAAAAAAAAHgAeAAEARgD6AhIBrgARAAATNjMyFxYzMjczBiMiJyYjIhVGBXg8Ny0oNwVLBX1BMjIjNwEOoEEyc7Q8N18AAAAABAA2AAEAAAAAAAEAEwAAAAEAAAAAAAIABwATAAMAAQQJAAEAJgAaAAMAAQQJAAIADgBAU3RyaWtldGhyb3VnaCBNYXJrc1JlZ3VsYXIAUwB0AHIAaQBrAGUAdABoAHIAbwB1AGcAaAAgAE0AYQByAGsAcwBSAGUAZwB1AGwAYQByAAIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAwAAAGEBAgRtYXJrAAAAAAEAAAAKAB4ALgABREZMVAAIAAQAAAAA//8AAQAAAAFjY21wAAgAAAACAAAAAgAEAAoARAAkAEQABgAAAAEACAADAAAAAQBAAAEAQAABAAAAAQAGAAAAAQAIAAMAAQASAAEAJgAAAAEAAAADAAEAAQACAAEAAAABAAgAAQAGAAEAAQABAAEAAA==';
+const LINE_ATTR = 'data-strikethrough';
+const FONT_VAR = '--strikethrough-font';
+
 const CSS_TEXT = `
+[${LINE_ATTR}] > .line-div > :is(.lineitem-text, .lineitem-bold, .lineitem-italic) {
+	font-family: "${MARKS_FAMILY}", var(${FONT_VAR}) !important;
+}
 .ti-strikethrough::before {
 	content: "\\200b";
 	display: inline-block;
@@ -361,6 +371,33 @@ function lineRanges(li) {
 	return { struck, marks };
 }
 
+const CARET_SELECTOR = '.listview-caret-self';
+
+/** Where Thymer draws the cursor in this line, or null. @param {Element} li */
+function caretX(li) {
+	const box = li.getBoundingClientRect();
+	for (const el of Array.from(document.querySelectorAll(CARET_SELECTOR))) {
+		const r = el.getBoundingClientRect();
+		const y = r.top + r.height / 2;
+		if (r.height > 0 && y >= box.top && y <= box.bottom && r.left >= box.left - 2 && r.left <= box.right + 2) return { x: r.left, y };
+	}
+	return null;
+}
+
+/** True while the plugin itself is pressing keys. */
+let pressing = false;
+
+/** Press a key in the editor. @param {string} key */
+function pressKey(key) {
+	const input = document.getElementById('virtualinput-wrapper')?.shadowRoot?.getElementById('virtualinput');
+	if (!input) return;
+	pressing = true;
+	input.dispatchEvent(new KeyboardEvent('keydown', { key, code: key, bubbles: true, composed: true, cancelable: true }));
+	pressing = false;
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
 /** Draws every struck text on screen, looking again only at the lines that change. */
 class Painter {
 	constructor() {
@@ -369,25 +406,66 @@ class Painter {
 		this.lines = new Map();
 		/** @type {Set<Element>} */
 		this.dirty = new Set();
-		this.timer = 0;
+		this.redrawTimer = 0;
+		/** Lines known to be struck, so that a redraw never causes another one. @type {Set<string|null>} */
+		this.known = new Set();
 	}
 
 	start() {
-		if (!this.registry) return false;
+		if (!this.registry) return;
+		// unicodeRange keeps the line's own font as the main one, so heights do not change.
+		this.font = new FontFace(MARKS_FAMILY, Uint8Array.from(atob(MARKS_FONT), (c) => c.charCodeAt(0)), { unicodeRange: 'U+7E' });
+		document.fonts.add(this.font);
+		this.font.load().catch(() => {});
 		this.observer = new MutationObserver((records) => this.onMutations(records));
 		this.observer.observe(document.body, { childList: true, characterData: true, subtree: true });
 		document.querySelectorAll(LISTITEM_SELECTOR).forEach((li) => this.dirty.add(li));
 		this.paint();
-		return true;
 	}
 
 	stop() {
 		if (this.observer) this.observer.disconnect();
-		clearTimeout(this.timer);
+		clearTimeout(this.redrawTimer);
+		if (this.font) document.fonts.delete(this.font);
+		for (const li of this.lines.keys()) this.unmark(li);
 		if (this.registry) {
 			this.registry.delete('strikethrough-text');
 			this.registry.delete('strikethrough-marks');
 		}
+	}
+
+	/** Give a struck line the font that hides the marks, in front of its own. */
+	mark(li) {
+		const span = li.querySelector(':scope > .line-div > :is(.lineitem-text, .lineitem-bold, .lineitem-italic)');
+		if (!span) return;
+		const guid = li.getAttribute('data-guid');
+		if (!this.known.has(guid)) this.redrawEditor();
+		this.known.add(guid);
+		const family = getComputedStyle(span).fontFamily.replace(`"${MARKS_FAMILY}", `, '');
+		li.style.setProperty(FONT_VAR, family);
+		li.setAttribute(LINE_ATTR, '');
+	}
+
+	unmark(li) {
+		if (li.isConnected && this.known.delete(li.getAttribute('data-guid'))) this.redrawEditor();
+		li.removeAttribute(LINE_ATTR);
+		li.style.removeProperty(FONT_VAR);
+	}
+
+	/**
+	 * Thymer places the cursor and the selection before the marks lose their
+	 * width: have it measure again, as it does when the theme changes.
+	 */
+	redrawEditor() {
+		clearTimeout(this.redrawTimer);
+		this.redrawTimer = window.setTimeout(() => {
+			const nodeData = /** @type {any} */ (globalThis).g_node_data;
+			for (const el of Array.from(document.querySelectorAll('listview-editor'))) {
+				const data = nodeData && nodeData.get ? nodeData.get(el) : null;
+				for (const editor of Object.values(data || {})) if (editor && editor.paintnext) editor.paintnext.selection = true;
+			}
+			document.dispatchEvent(new Event('themecsschange'));
+		}, 0);
 	}
 
 	/** @param {MutationRecord[]} records */
@@ -403,16 +481,21 @@ class Painter {
 			}
 			if (rec.removedNodes.length) removed = true;
 		}
-		if ((this.dirty.size || (removed && this.lines.size)) && !this.timer) this.timer = window.setTimeout(() => this.paint(), 0);
+		if (this.dirty.size || (removed && this.lines.size)) this.paint(); // before the browser draws: no flicker
 	}
 
 	paint() {
-		this.timer = 0;
 		let changed = false;
 		for (const li of this.dirty) {
 			const found = li.isConnected && (li.textContent || '').includes(MARK) ? lineRanges(li) : null;
-			if (found) this.lines.set(li, found);
-			if (found || this.lines.delete(li)) changed = true;
+			if (found) {
+				this.lines.set(li, found);
+				this.mark(li);
+				changed = true;
+			} else if (this.lines.delete(li)) {
+				this.unmark(li);
+				changed = true;
+			}
 		}
 		this.dirty.clear();
 		for (const li of Array.from(this.lines.keys())) if (!li.isConnected && this.lines.delete(li)) changed = true;
@@ -433,6 +516,8 @@ class Plugin extends AppPlugin {
 		/** @type {{targets: {guid: string, start?: number, end?: number}[], at: number}|null} */
 		this.stash = null;
 		this.busy = false;
+		/** What was just struck: pressing the keys again right away undoes exactly that. */
+		this.last = null;
 
 		this.ui.injectCSS(CSS_TEXT);
 		this.painter = new Painter();
@@ -445,11 +530,14 @@ class Plugin extends AppPlugin {
 		});
 
 		this.onKey = (ev) => this.handleKey(ev);
+		this.onPointer = () => (this.last = null);
 		window.addEventListener('keydown', this.onKey, true);
+		window.addEventListener('pointerdown', this.onPointer, true);
 	}
 
 	onUnload() {
 		window.removeEventListener('keydown', this.onKey, true);
+		window.removeEventListener('pointerdown', this.onPointer, true);
 		if (this.painter) this.painter.stop();
 	}
 
@@ -479,6 +567,9 @@ class Plugin extends AppPlugin {
 
 	/** @param {KeyboardEvent} ev */
 	handleKey(ev) {
+		if (pressing || ['Control', 'Shift', 'Meta', 'Alt'].includes(ev.key)) return;
+		const last = this.last;
+		this.last = null;
 		if (!ev.ctrlKey && !ev.metaKey) return;
 		const ours = ev.code === 'KeyX' && ev.shiftKey && !ev.altKey && ev.ctrlKey !== ev.metaKey;
 		let targets = [];
@@ -492,7 +583,7 @@ class Plugin extends AppPlugin {
 		if (!ours) return;
 		ev.preventDefault();
 		ev.stopImmediatePropagation();
-		if (!ev.repeat) void this.toggle(targets);
+		if (!ev.repeat) void this.toggle(last || targets);
 	}
 
 	/**
@@ -512,11 +603,30 @@ class Plugin extends AppPlugin {
 				.join('');
 			if (normalized(saved) === normalized(shownText(li))) return { item, segments, rendered: renderedText(li) };
 			if (Date.now() > deadline) return null;
-			await new Promise((r) => setTimeout(r, 100));
+			await sleep(100);
 		}
 	}
 
-	/** @param {{guid: string, start?: number, end?: number}[]} targets */
+	/**
+	 * Adding or removing the marks shifts the cursor by a couple of characters:
+	 * walk it back to where it was on screen.
+	 * @param {string} guid
+	 * @param {{x: number, y: number}} before
+	 */
+	async restoreCaret(guid, before) {
+		for (let i = 0; i < 5; i++) {
+			await sleep(40);
+			const li = findLine(guid);
+			const now = li && caretX(li);
+			if (!now || !this.inEditor() || Math.abs(now.y - before.y) > 4 || Math.abs(now.x - before.x) < 1) return;
+			pressKey(now.x < before.x ? 'ArrowRight' : 'ArrowLeft');
+		}
+	}
+
+	/**
+	 * `cells` counts characters without the marks, so it stays valid when they change.
+	 * @param {{guid: string, start?: number, end?: number, cells?: number[]}[]} targets
+	 */
 	async toggle(targets) {
 		if (this.busy) return;
 		this.busy = true;
@@ -530,19 +640,31 @@ class Plugin extends AppPlugin {
 					this.toast('Nothing was changed', 'Thymer is still saving this line. Try again in a moment.');
 					return;
 				}
-				const range =
-					t.start === undefined || t.end === undefined
-						? null
-						: { start: toFlatOffset(line.segments, line.rendered, t.start), end: toFlatOffset(line.segments, line.rendered, t.end) };
-				const visible = visibleIn(toCells(line.segments), range);
-				if (visible.length) lines.push({ ...line, range, struck: visible.every((c) => c.struck) });
+				const cells = toCells(line.segments);
+				let range = null;
+				if (t.cells) range = { start: cells[t.cells[0]].at, end: cells[t.cells[1]].at + 1 };
+				else if (t.start !== undefined && t.end !== undefined)
+					range = { start: toFlatOffset(line.segments, line.rendered, t.start), end: toFlatOffset(line.segments, line.rendered, t.end) };
+				const visible = visibleIn(cells, range);
+				if (!visible.length) continue;
+				const again = range ? { guid: t.guid, cells: [cells.indexOf(visible[0]), cells.indexOf(visible[visible.length - 1])] } : { guid: t.guid };
+				lines.push({ ...line, range, again, struck: visible.every((c) => c.struck) });
 			}
 			if (!lines.length) {
 				this.toast('Nothing to strike', 'Put the cursor on a line with text, or select some text.');
 				return;
 			}
 			const strike = !lines.every((l) => l.struck);
+			const rects = Array.from(document.querySelectorAll(SELECTION_HIGHLIGHT_SELECTOR)).map((el) => el.getBoundingClientRect());
+			const selected = targets.some((t) => t.start !== undefined) && rects.length > 0;
+			const end = selected ? rects.reduce((p, q) => (q.bottom > p.bottom + 2 || (Math.abs(q.bottom - p.bottom) <= 2 && q.right > p.right) ? q : p)) : null;
+			const caretGuid = lines[lines.length - 1].again.guid;
+			const caretLine = findLine(caretGuid);
+			const caret = !this.inEditor() ? null : end ? { x: end.right, y: end.top + end.height / 2 } : caretLine && caretX(caretLine);
 			for (const l of lines) await l.item.setSegments(/** @type {any} */ (setStrike(l.segments, l.range, strike)));
+			if (selected && this.inEditor()) pressKey('ArrowRight'); // close the selection
+			if (caret) await this.restoreCaret(caretGuid, caret);
+			this.last = lines.map((l) => l.again);
 		} catch (e) {
 			this.toast('Strikethrough: something went wrong', String((e && e.message) || e));
 		} finally {

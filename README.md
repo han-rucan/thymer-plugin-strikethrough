@@ -13,7 +13,7 @@ The tildes are ordinary text in the note, so the Markdown mirror and exports con
 
 ## Limits
 
-- The tildes are invisible but keep their width: there is a small gap around struck text, and the cursor moves through it.
+- The tildes are invisible and take no space, but the arrow keys still step over them.
 - Without the plugin, the tildes are visible.
 - Undo (Ctrl+Z) does not undo the shortcut: press it again instead.
 - Code blocks and inline code are left alone.

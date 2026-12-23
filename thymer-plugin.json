@@ -2,7 +2,7 @@
   "id": "han-rucan.strikethrough",
   "name": "Strikethrough",
   "author": "Antonio Ruccia",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "type": "global",
   "description": "Strike through the selected text, or the line under the cursor, with Ctrl/Cmd+Shift+X. Uses Markdown ~~tildes~~.",
   "files": {
