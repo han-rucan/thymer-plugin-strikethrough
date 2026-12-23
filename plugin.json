@@ -1,0 +1,6 @@
+{
+	"ver": 1,
+	"name": "Strikethrough",
+	"icon": "strikethrough",
+	"description": "Strike through the selected text, or the line under the cursor, with Ctrl/Cmd+Shift+X."
+}

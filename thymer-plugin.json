@@ -1,0 +1,14 @@
+{
+  "id": "han-rucan.strikethrough",
+  "name": "Strikethrough",
+  "author": "Antonio Ruccia",
+  "version": "1.0.0",
+  "type": "global",
+  "description": "Strike through the selected text, or the line under the cursor, with Ctrl/Cmd+Shift+X.",
+  "files": {
+    "config": "plugin.json",
+    "js": "plugin.js"
+  },
+  "homepage": "https://github.com/han-rucan/thymer-plugin-strikethrough",
+  "license": "MIT"
+}
